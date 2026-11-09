@@ -1,0 +1,32 @@
+=== Date ===
+01/10/2026 
+08:00
+
+=== adb trouve ? ===
+OUI : C:\Users\Didi\AppData\Local\Android\Sdk\platform-tools\adb.exe
+
+=== Telephones connectes ===
+List of devices attached
+120874551H002731       device product:A667L-OP model:itel_A667L device:itel-A667L transport_id:1
+
+
+=== Activation adb reverse ===
+UsbFfs tcp:55000 tcp:55000
+
+
+=== Serveur a l'ecoute sur le port 55000 ? ===
+  TCP    0.0.0.0:55000          0.0.0.0:0              LISTENING       22348
+  TCP    127.0.0.1:58269        127.0.0.1:55000        TIME_WAIT       0
+
+=== Test du serveur depuis le PC ===
+code HTTP : 200
+
+=== Test depuis le telephone ===
+curl indisponible ou echec
+/system/bin/sh: curl: inaccessible or not found
+
+nc : port NON joignable
+nc: Unknown option 'z' (see "nc --help")
+
+=== Adresses IP du PC ===
+   Adresse IPv4. . . . . . . . . . . . . .: 192.168.153.51

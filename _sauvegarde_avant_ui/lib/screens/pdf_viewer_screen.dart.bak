@@ -1,0 +1,107 @@
+import 'dart:io';
+import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
+import 'package:flutter_pdfview/flutter_pdfview.dart';
+import 'package:path_provider/path_provider.dart';
+import '../utils/erreurs.dart';
+
+/// Affiche un PDF directement dans l'app (téléchargé puis rendu via
+/// flutter_pdfview) — l'élève reste dans le parcours ExamIA pour lire
+/// un sujet, au lieu d'être renvoyé vers une appli externe.
+class PdfViewerScreen extends StatefulWidget {
+  final String url;
+  final String titre;
+
+  const PdfViewerScreen({super.key, required this.url, required this.titre});
+
+  @override
+  State<PdfViewerScreen> createState() => _PdfViewerScreenState();
+}
+
+class _PdfViewerScreenState extends State<PdfViewerScreen> {
+  String? _cheminLocal;
+  String? _erreur;
+
+  @override
+  void initState() {
+    super.initState();
+    _telecharger();
+  }
+
+  Future<void> _telecharger() async {
+    try {
+      final response = await http
+          .get(Uri.parse(widget.url))
+          .timeout(const Duration(seconds: 30));
+      if (response.statusCode != 200) {
+        throw Exception("Téléchargement impossible (${response.statusCode}).");
+      }
+
+      final dossierTemp = await getTemporaryDirectory();
+      final nomFichier = widget.url.split('/').last.split('?').first;
+      final fichier = File("${dossierTemp.path}/$nomFichier");
+      await fichier.writeAsBytes(response.bodyBytes);
+
+      if (!mounted) return;
+      setState(() => _cheminLocal = fichier.path);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _erreur = messageErreurLisible(e));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: Text(widget.titre)),
+      body: _erreur != null
+          ? Center(
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.error_outline,
+                      color: Theme.of(context).colorScheme.error,
+                      size: 48,
+                    ),
+                    const SizedBox(height: 12),
+                    Text(
+                      "Impossible d'afficher ce PDF.\n$_erreur",
+                      textAlign: TextAlign.center,
+                    ),
+                    const SizedBox(height: 16),
+                    OutlinedButton.icon(
+                      onPressed: () {
+                        setState(() => _erreur = null);
+                        _telecharger();
+                      },
+                      icon: const Icon(Icons.refresh),
+                      label: const Text("Réessayer"),
+                    ),
+                  ],
+                ),
+              ),
+            )
+          : _cheminLocal == null
+          ? const Center(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  CircularProgressIndicator(),
+                  SizedBox(height: 16),
+                  Text("Téléchargement du sujet..."),
+                ],
+              ),
+            )
+          : PDFView(
+              filePath: _cheminLocal!,
+              enableSwipe: true,
+              swipeHorizontal: false,
+              autoSpacing: true,
+              pageFling: true,
+            ),
+    );
+  }
+}

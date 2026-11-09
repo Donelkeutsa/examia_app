@@ -1,0 +1,34 @@
+import 'package:flutter/material.dart';
+
+/// Petit bandeau discret affiché quand les données montrées à l'écran
+/// viennent du cache local (pas du réseau) — pour que l'élève sache
+/// qu'il consulte une version potentiellement ancienne.
+class OfflineBanner extends StatelessWidget {
+  const OfflineBanner({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+      color: Theme.of(context).colorScheme.tertiaryContainer,
+      child: Row(
+        children: [
+          Icon(
+            Icons.cloud_off_outlined,
+            size: 16,
+            color: Theme.of(context).colorScheme.onTertiaryContainer,
+          ),
+          const SizedBox(width: 8),
+          Text(
+            "Mode hors ligne — données déjà téléchargées",
+            style: TextStyle(
+              fontSize: 12,
+              color: Theme.of(context).colorScheme.onTertiaryContainer,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}

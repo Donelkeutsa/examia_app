@@ -1,0 +1,115 @@
+import 'package:flutter/material.dart';
+import '../services/repository.dart';
+import '../widgets/animated_pressable.dart';
+import '../widgets/app_states.dart';
+import '../widgets/offline_banner.dart';
+import '../widgets/responsive_content.dart';
+import 'matieres_screen.dart';
+
+/// Écran affiché après avoir choisi une Classe : liste des Séries
+/// disponibles (A4, C, D, TI). Étape intermédiaire avant la
+/// sélection de Matière — sera enrichi plus tard pour filtrer via
+/// /api/programme/ selon la classe déjà choisie.
+class SeriesScreen extends StatefulWidget {
+  final String classeNom;
+  final int classeId;
+
+  const SeriesScreen({
+    super.key,
+    required this.classeNom,
+    required this.classeId,
+  });
+
+  @override
+  State<SeriesScreen> createState() => _SeriesScreenState();
+}
+
+class _SeriesScreenState extends State<SeriesScreen> {
+  late Future<CachedResult<List<dynamic>>> _seriesFuture;
+
+  @override
+  void initState() {
+    super.initState();
+    _seriesFuture = Repository.getSeries();
+  }
+
+  void _refresh() {
+    setState(() {
+      _seriesFuture = Repository.getSeries();
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: Text(widget.classeNom)),
+      body: FutureBuilder<CachedResult<List<dynamic>>>(
+        future: _seriesFuture,
+        builder: (context, snapshot) {
+          if (snapshot.connectionState == ConnectionState.waiting) {
+            return const Center(child: CircularProgressIndicator());
+          }
+          if (snapshot.hasError) {
+            return ErrorState(
+              error: snapshot.error.toString(),
+              onRetry: _refresh,
+            );
+          }
+          final result = snapshot.data!;
+          final series = result.data;
+
+          if (series.isEmpty) {
+            return EmptyState(
+              message: "Aucune série trouvée pour le moment.",
+              onRetry: _refresh,
+            );
+          }
+
+          return Column(
+            children: [
+              if (result.fromCache) const OfflineBanner(),
+              Expanded(
+                child: ResponsiveContent(
+                  child: ListView.builder(
+                    padding: const EdgeInsets.symmetric(vertical: 12),
+                    itemCount: series.length,
+                    itemBuilder: (context, index) {
+                      final serie = series[index];
+                      return AnimatedPressable(
+                        onTap: () {
+                          Navigator.of(context).push(
+                            MaterialPageRoute(
+                              builder: (_) => MatieresScreen(
+                                classeId: widget.classeId,
+                                classeNom: widget.classeNom,
+                                serieId: serie["id"],
+                                serieCode: serie["code"],
+                              ),
+                            ),
+                          );
+                        },
+                        child: Card(
+                          child: ListTile(
+                            leading: const Icon(Icons.menu_book_outlined),
+                            title: Text(
+                              serie["code"],
+                              style: const TextStyle(
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            subtitle: Text(serie["nom"]),
+                            trailing: const Icon(Icons.chevron_right),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+}

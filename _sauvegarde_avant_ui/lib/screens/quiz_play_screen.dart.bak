@@ -1,0 +1,735 @@
+import 'package:flutter/material.dart';
+import '../services/api_service.dart';
+import '../services/repository.dart';
+import 'ia_chat_screen.dart';
+import '../widgets/animated_pressable.dart';
+import '../widgets/app_states.dart';
+import '../widgets/offline_banner.dart';
+import '../widgets/responsive_content.dart';
+
+/// Écran de jeu d'un quiz : affiche une question à la fois, avec
+/// transition animée entre elles, sélection d'option animée, et un
+/// écran de fin récapitulatif.
+///
+/// Deux modes d'utilisation :
+/// - [quizId] fourni : joue un quiz précis (comportement historique).
+/// - [classeId]+[serieId]+[matiereId] fournis : joue un lot de TOUTES
+///   les questions disponibles pour cette combinaison, mélangées et
+///   indépendantes de l'année d'origine du sujet — c'est le mode
+///   utilisé depuis l'écran des matières.
+/// Pas de mode hors-ligne pour le lot mélangé (contrairement au mode
+/// quiz précis, qui passe par Repository et son cache).
+///
+/// ⚠️ IMPORTANT : l'API ne renvoie volontairement PAS la bonne réponse
+/// (voir ReponseOptionSerializer côté Django — masqué pour la sécurité).
+/// Cet écran enregistre donc les réponses choisies mais ne peut pas
+/// encore dire si elles sont correctes. La correction/score arrivera
+/// avec l'endpoint de soumission de résultats, pas encore construit.
+class QuizPlayScreen extends StatefulWidget {
+  final int? quizId;
+  final int? classeId;
+  final int? serieId;
+  final int? matiereId;
+  final String quizTitre;
+
+  const QuizPlayScreen({
+    super.key,
+    this.quizId,
+    this.classeId,
+    this.serieId,
+    this.matiereId,
+    required this.quizTitre,
+  }) : assert(
+         quizId != null ||
+             (classeId != null && serieId != null && matiereId != null),
+         "Fournis soit quizId, soit classeId+serieId+matiereId.",
+       );
+
+  @override
+  State<QuizPlayScreen> createState() => _QuizPlayScreenState();
+}
+
+class _QuizPlayScreenState extends State<QuizPlayScreen> {
+  late Future<CachedResult<Map<String, dynamic>>> _quizFuture;
+  int _currentIndex = 0;
+  final Map<int, int> _selectedOptionByQuestion = {};
+  bool _finished = false;
+  bool _soumissionEnCours = false;
+  Map<String, dynamic>? _resultatSoumis;
+  String? _erreurSoumission;
+  List<dynamic> _questionsCache = [];
+
+  @override
+  void initState() {
+    super.initState();
+    _quizFuture = _charger();
+  }
+
+  Future<CachedResult<Map<String, dynamic>>> _charger() {
+    if (widget.quizId != null) {
+      return Repository.getQuizDetail(widget.quizId!);
+    }
+    return _chargerPool();
+  }
+
+  Future<CachedResult<Map<String, dynamic>>> _chargerPool() async {
+    final data = await ApiService.fetchQuizPool(
+      classeId: widget.classeId!,
+      serieId: widget.serieId!,
+      matiereId: widget.matiereId!,
+    );
+    return CachedResult(data: data, fromCache: false);
+  }
+
+  void _refresh() {
+    setState(() {
+      _quizFuture = _charger();
+      _currentIndex = 0;
+      _selectedOptionByQuestion.clear();
+      _finished = false;
+      _soumissionEnCours = false;
+      _resultatSoumis = null;
+      _erreurSoumission = null;
+    });
+  }
+
+  void _selectOption(int questionId, int optionId) {
+    setState(() {
+      _selectedOptionByQuestion[questionId] = optionId;
+    });
+  }
+
+  void _goNext(int totalQuestions) {
+    if (_currentIndex < totalQuestions - 1) {
+      setState(() => _currentIndex++);
+    } else {
+      setState(() => _finished = true);
+      _soumettreResultats();
+    }
+  }
+
+  Future<void> _soumettreResultats() async {
+    setState(() {
+      _soumissionEnCours = true;
+      _erreurSoumission = null;
+    });
+    try {
+      final reponses = _questionsCache.map((q) {
+        final qMap = q as Map<String, dynamic>;
+        final questionId = qMap["id"] as int;
+        return {
+          "question_id": questionId,
+          "option_id": _selectedOptionByQuestion[questionId],
+        };
+      }).toList();
+
+      final result = await ApiService.submitResultats(
+        quizId: widget.quizId,
+        classeId: widget.classeId,
+        serieId: widget.serieId,
+        matiereId: widget.matiereId,
+        reponses: reponses,
+      );
+      if (mounted) setState(() => _resultatSoumis = result);
+    } catch (e) {
+      if (mounted) {
+        setState(
+          () => _erreurSoumission = e.toString().replaceFirst(
+            "Exception: ",
+            "",
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _soumissionEnCours = false);
+    }
+  }
+
+  void _goPrevious() {
+    if (_currentIndex > 0) {
+      setState(() => _currentIndex--);
+    }
+  }
+
+  void _showExplanation(
+    BuildContext context,
+    int questionId,
+    int? selectedOptionId,
+  ) {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (context) {
+        return _ExplanationSheet(
+          questionId: questionId,
+          optionChoisieId: selectedOptionId,
+        );
+      },
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: Text(widget.quizTitre)),
+      body: FutureBuilder<CachedResult<Map<String, dynamic>>>(
+        future: _quizFuture,
+        builder: (context, snapshot) {
+          if (snapshot.connectionState == ConnectionState.waiting) {
+            return const Center(child: CircularProgressIndicator());
+          }
+          if (snapshot.hasError) {
+            return ErrorState(
+              error: snapshot.error.toString(),
+              onRetry: _refresh,
+            );
+          }
+
+          final result = snapshot.data!;
+          final quiz = result.data;
+          final questions = (quiz["questions"] as List<dynamic>? ?? []);
+          _questionsCache = questions;
+          final offlineBanner = result.fromCache
+              ? const OfflineBanner()
+              : const SizedBox.shrink();
+
+          if (questions.isEmpty) {
+            return Column(
+              children: [
+                offlineBanner,
+                Expanded(
+                  child: EmptyState(
+                    message: "Ce quiz ne contient encore aucune question.",
+                    onRetry: _refresh,
+                  ),
+                ),
+              ],
+            );
+          }
+
+          if (_finished) {
+            return Column(
+              children: [
+                offlineBanner,
+                Expanded(
+                  child: _QuizFinishedView(
+                    totalQuestions: questions.length,
+                    answeredCount: _selectedOptionByQuestion.length,
+                    questions: questions,
+                    soumissionEnCours: _soumissionEnCours,
+                    resultat: _resultatSoumis,
+                    erreur: _erreurSoumission,
+                    onRetrySoumission: _soumettreResultats,
+                    onRestart: _refresh,
+                  ),
+                ),
+              ],
+            );
+          }
+
+          final question = questions[_currentIndex] as Map<String, dynamic>;
+          final options = (question["options"] as List<dynamic>? ?? []);
+          final questionId = question["id"] as int;
+          final selectedOptionId = _selectedOptionByQuestion[questionId];
+          final isLast = _currentIndex == questions.length - 1;
+
+          return ResponsiveContent(
+            child: Padding(
+              padding: const EdgeInsets.all(16.0),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  offlineBanner,
+                  LinearProgressIndicator(
+                    value: (_currentIndex + 1) / questions.length,
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    "Question ${_currentIndex + 1} / ${questions.length}",
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                  const SizedBox(height: 16),
+                  Expanded(
+                    child: AnimatedSwitcher(
+                      duration: const Duration(milliseconds: 250),
+                      transitionBuilder: (child, animation) {
+                        final offsetAnimation = Tween<Offset>(
+                          begin: const Offset(0.08, 0),
+                          end: Offset.zero,
+                        ).animate(animation);
+                        return FadeTransition(
+                          opacity: animation,
+                          child: SlideTransition(
+                            position: offsetAnimation,
+                            child: child,
+                          ),
+                        );
+                      },
+                      child: SingleChildScrollView(
+                        key: ValueKey(questionId),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Text(
+                              question["enonce"] ?? "",
+                              style: const TextStyle(
+                                fontSize: 18,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            const SizedBox(height: 20),
+                            ...options.map((option) {
+                              final optionMap = option as Map<String, dynamic>;
+                              final optionId = optionMap["id"] as int;
+                              final isSelected = optionId == selectedOptionId;
+
+                              return Padding(
+                                padding: const EdgeInsets.only(bottom: 12),
+                                child: AnimatedPressable(
+                                  onTap: () =>
+                                      _selectOption(questionId, optionId),
+                                  child: AnimatedContainer(
+                                    duration: const Duration(
+                                      milliseconds: 200,
+                                    ),
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 18,
+                                      vertical: 16,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: isSelected
+                                          ? Theme.of(
+                                              context,
+                                            ).colorScheme.primaryContainer
+                                          : Theme.of(
+                                              context,
+                                            ).colorScheme.surface,
+                                      borderRadius: BorderRadius.circular(14),
+                                      border: Border.all(
+                                        color: isSelected
+                                            ? Theme.of(
+                                                context,
+                                              ).colorScheme.primary
+                                            : Theme.of(
+                                                context,
+                                              ).colorScheme.outline,
+                                        width: isSelected ? 2 : 1,
+                                      ),
+                                    ),
+                                    child: Row(
+                                      children: [
+                                        Icon(
+                                          isSelected
+                                              ? Icons.radio_button_checked
+                                              : Icons.radio_button_unchecked,
+                                          color: isSelected
+                                              ? Theme.of(
+                                                  context,
+                                                ).colorScheme.primary
+                                              : Theme.of(
+                                                  context,
+                                                ).colorScheme.outline,
+                                        ),
+                                        const SizedBox(width: 12),
+                                        Expanded(
+                                          child: Text(optionMap["texte"] ?? ""),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              );
+                            }),
+                            const SizedBox(height: 8),
+                            Wrap(
+                              spacing: 4,
+                              children: [
+                                TextButton.icon(
+                                  onPressed: () => _showExplanation(
+                                    context,
+                                    questionId,
+                                    selectedOptionId,
+                                  ),
+                                  icon: const Icon(Icons.lightbulb_outline),
+                                  label: const Text("Pourquoi ?"),
+                                ),
+                                TextButton.icon(
+                                  onPressed: () {
+                                    Navigator.of(context).push(
+                                      MaterialPageRoute(
+                                        builder: (_) => IaChatScreen(
+                                          questionId: questionId,
+                                          contextLabel:
+                                              (question["enonce"] as String?)
+                                                  ?.trim(),
+                                        ),
+                                      ),
+                                    );
+                                  },
+                                  icon: const Icon(
+                                    Icons.chat_bubble_outline,
+                                  ),
+                                  label: const Text("Poser une question"),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                  Row(
+                    children: [
+                      if (_currentIndex > 0)
+                        Expanded(
+                          child: AnimatedPressable(
+                            onTap: _goPrevious,
+                            child: OutlinedButton(
+                              onPressed: _goPrevious,
+                              child: const Text("Précédent"),
+                            ),
+                          ),
+                        ),
+                      if (_currentIndex > 0) const SizedBox(width: 12),
+                      Expanded(
+                        child: AnimatedPressable(
+                          onTap: () => _goNext(questions.length),
+                          child: FilledButton(
+                            onPressed: () => _goNext(questions.length),
+                            child: Text(isLast ? "Terminer" : "Suivant"),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+/// Fenêtre affichant l'explication IA d'une question. Gère elle-même
+/// son appel réseau (chargement / résultat / erreur avec réessai) pour
+/// ne pas polluer l'écran de quiz principal.
+class _ExplanationSheet extends StatefulWidget {
+  final int questionId;
+  final int? optionChoisieId;
+
+  const _ExplanationSheet({
+    required this.questionId,
+    required this.optionChoisieId,
+  });
+
+  @override
+  State<_ExplanationSheet> createState() => _ExplanationSheetState();
+}
+
+class _ExplanationSheetState extends State<_ExplanationSheet> {
+  late Future<Map<String, dynamic>> _future;
+
+  @override
+  void initState() {
+    super.initState();
+    _future = _fetch();
+  }
+
+  Future<Map<String, dynamic>> _fetch() {
+    return ApiService.explainQuestion(
+      questionId: widget.questionId,
+      optionChoisieId: widget.optionChoisieId,
+    );
+  }
+
+  void _retry() {
+    setState(() => _future = _fetch());
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: EdgeInsets.only(
+        left: 20,
+        right: 20,
+        top: 8,
+        bottom: MediaQuery.of(context).viewInsets.bottom + 24,
+      ),
+      child: FutureBuilder<Map<String, dynamic>>(
+        future: _future,
+        builder: (context, snapshot) {
+          if (snapshot.connectionState == ConnectionState.waiting) {
+            return const SizedBox(
+              height: 160,
+              child: Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    CircularProgressIndicator(),
+                    SizedBox(height: 16),
+                    Text("L'IA réfléchit..."),
+                  ],
+                ),
+              ),
+            );
+          }
+
+          if (snapshot.hasError) {
+            return SizedBox(
+              height: 160,
+              child: Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.error_outline,
+                      color: Theme.of(context).colorScheme.error,
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      "Impossible d'obtenir une explication.\n"
+                      "${snapshot.error}",
+                      textAlign: TextAlign.center,
+                    ),
+                    const SizedBox(height: 12),
+                    OutlinedButton.icon(
+                      onPressed: _retry,
+                      icon: const Icon(Icons.refresh),
+                      label: const Text("Réessayer"),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          }
+
+          final data = snapshot.data!;
+          final explication = data["explication"] as String? ?? "";
+          final depuisCache = data["depuis_cache"] == true;
+
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  const Icon(Icons.lightbulb_outline),
+                  const SizedBox(width: 8),
+                  Text(
+                    "Explication",
+                    style: Theme.of(context).textTheme.titleMedium,
+                  ),
+                  const Spacer(),
+                  if (depuisCache)
+                    Tooltip(
+                      message: "Déjà générée précédemment",
+                      child: Icon(
+                        Icons.bolt,
+                        size: 18,
+                        color: Theme.of(context).colorScheme.outline,
+                      ),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Text(explication),
+            ],
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _QuizFinishedView extends StatelessWidget {
+  final int totalQuestions;
+  final int answeredCount;
+  final List<dynamic> questions;
+  final bool soumissionEnCours;
+  final Map<String, dynamic>? resultat;
+  final String? erreur;
+  final VoidCallback onRetrySoumission;
+  final VoidCallback onRestart;
+
+  const _QuizFinishedView({
+    required this.totalQuestions,
+    required this.answeredCount,
+    required this.questions,
+    required this.soumissionEnCours,
+    required this.resultat,
+    required this.erreur,
+    required this.onRetrySoumission,
+    required this.onRestart,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    if (soumissionEnCours) {
+      return const Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            CircularProgressIndicator(),
+            SizedBox(height: 16),
+            Text("Calcul de ton score..."),
+          ],
+        ),
+      );
+    }
+
+    if (erreur != null) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                Icons.error_outline,
+                color: Theme.of(context).colorScheme.error,
+                size: 48,
+              ),
+              const SizedBox(height: 12),
+              Text(
+                "Impossible d'envoyer tes réponses.\n$erreur",
+                textAlign: TextAlign.center,
+              ),
+              const SizedBox(height: 16),
+              OutlinedButton.icon(
+                onPressed: onRetrySoumission,
+                icon: const Icon(Icons.refresh),
+                label: const Text("Réessayer"),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    if (resultat == null) {
+      // Ne devrait pas arriver (ni en cours, ni erreur, ni résultat),
+      // filet de sécurité minimal.
+      return Center(
+        child: OutlinedButton.icon(
+          onPressed: onRetrySoumission,
+          icon: const Icon(Icons.refresh),
+          label: const Text("Réessayer"),
+        ),
+      );
+    }
+
+    final score = resultat!["score"] as num;
+    final corrections = (resultat!["corrections"] as List<dynamic>? ?? []);
+    final correctionsParQuestion = {
+      for (final c in corrections) (c as Map<String, dynamic>)["question_id"]: c,
+    };
+
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        Center(
+          child: Column(
+            children: [
+              TweenAnimationBuilder<double>(
+                tween: Tween(begin: 0.5, end: 1.0),
+                duration: const Duration(milliseconds: 400),
+                curve: Curves.elasticOut,
+                builder: (context, scale, child) {
+                  return Transform.scale(scale: scale, child: child);
+                },
+                child: Icon(
+                  Icons.check_circle_outline,
+                  size: 64,
+                  color: Theme.of(context).colorScheme.primary,
+                ),
+              ),
+              const SizedBox(height: 12),
+              Text(
+                "${score.toStringAsFixed(1)} / 20",
+                style: const TextStyle(fontSize: 32, fontWeight: FontWeight.w800),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                "${resultat!["nombre_correctes"]} bonnes réponses sur "
+                "${resultat!["nombre_questions"]}",
+                style: Theme.of(context).textTheme.bodyMedium,
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 24),
+        Text(
+          "Correction détaillée",
+          style: Theme.of(context).textTheme.titleMedium,
+        ),
+        const SizedBox(height: 8),
+        ...questions.map((q) {
+          final qMap = q as Map<String, dynamic>;
+          final questionId = qMap["id"] as int;
+          final correction = correctionsParQuestion[questionId];
+          final correcte = correction?["correcte"] == true;
+          final bonneReponseTexte = correction?["bonne_option_texte"] as String?;
+          final explication = correction?["explication"] as String?;
+
+          return Card(
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Icon(
+                        correcte ? Icons.check_circle : Icons.cancel,
+                        color: correcte ? Colors.green : Colors.red,
+                        size: 20,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          qMap["enonce"] ?? "",
+                          style: const TextStyle(fontWeight: FontWeight.w600),
+                        ),
+                      ),
+                    ],
+                  ),
+                  if (!correcte && bonneReponseTexte != null) ...[
+                    const SizedBox(height: 6),
+                    Text(
+                      "Bonne réponse : $bonneReponseTexte",
+                      style: const TextStyle(color: Colors.green),
+                    ),
+                  ],
+                  if (explication != null && explication.isNotEmpty) ...[
+                    const SizedBox(height: 6),
+                    Text(
+                      explication,
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          );
+        }),
+        const SizedBox(height: 16),
+        Center(
+          child: AnimatedPressable(
+            onTap: onRestart,
+            child: FilledButton.icon(
+              onPressed: onRestart,
+              icon: const Icon(Icons.refresh),
+              label: const Text("Recommencer"),
+            ),
+          ),
+        ),
+        const SizedBox(height: 24),
+      ],
+    );
+  }
+}
