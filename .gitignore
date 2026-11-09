@@ -49,3 +49,9 @@ android/key.properties
 *.keystore
 *.apk
 *.aab
+# Fichiers locaux
+_sauvegarde_avant_ui/
+*.bak
+diag_connexion.*
+*.iml
+.idea/
